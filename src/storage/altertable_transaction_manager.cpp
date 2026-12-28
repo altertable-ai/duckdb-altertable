@@ -1,40 +1,48 @@
 #include "storage/altertable_transaction_manager.hpp"
-#include "duckdb/main/attached_database.hpp"
+#include "storage/altertable_catalog.hpp"
 
 namespace duckdb {
 
-AltertableTransactionManager::AltertableTransactionManager(AttachedDatabase &db_p,
-                                                           AltertableCatalog &altertable_catalog)
-    : TransactionManager(db_p), altertable_catalog(altertable_catalog) {
+AltertableTransactionManager::AltertableTransactionManager(AttachedDatabase &db, AltertableCatalog &catalog_p)
+    : TransactionManager(db), catalog(catalog_p) {
 }
 
 Transaction &AltertableTransactionManager::StartTransaction(ClientContext &context) {
-	auto transaction = make_uniq<AltertableTransaction>(altertable_catalog, *this, context);
-	transaction->Start();
+	auto transaction = make_uniq<AltertableTransaction>(catalog, *this, context);
 	auto &result = *transaction;
-	lock_guard<mutex> l(transaction_lock);
+	lock_guard<mutex> guard(transaction_lock);
 	transactions[result] = std::move(transaction);
 	return result;
 }
 
+unique_ptr<AltertableTransaction> AltertableTransactionManager::RemoveTransaction(Transaction &transaction) {
+	lock_guard<mutex> guard(transaction_lock);
+	auto entry = transactions.find(transaction);
+	auto result = std::move(entry->second);
+	transactions.erase(entry);
+	return result;
+}
+
 ErrorData AltertableTransactionManager::CommitTransaction(ClientContext &context, Transaction &transaction) {
-	auto &altertable_transaction = transaction.Cast<AltertableTransaction>();
-	altertable_transaction.Commit();
-	lock_guard<mutex> l(transaction_lock);
-	transactions.erase(transaction);
+	auto finished_transaction = RemoveTransaction(transaction);
+	try {
+		finished_transaction->Commit();
+	} catch (std::exception &ex) {
+		catalog.ClearCache();
+		return ErrorData(ex);
+	}
 	return ErrorData();
 }
 
 void AltertableTransactionManager::RollbackTransaction(Transaction &transaction) {
-	auto &altertable_transaction = transaction.Cast<AltertableTransaction>();
-	altertable_transaction.Rollback();
-	lock_guard<mutex> l(transaction_lock);
-	transactions.erase(transaction);
+	auto finished_transaction = RemoveTransaction(transaction);
+	// the cached entries may describe changes that are being undone
+	catalog.ClearCache();
+	finished_transaction->Rollback();
 }
 
 void AltertableTransactionManager::Checkpoint(ClientContext &context, bool force) {
-	// DuckDB CHECKPOINT is for local storage; remote Arrow Flight SQL has no equivalent.
-	// Do not send SQL "CHECKPOINT" to the remote engine (PostgreSQL treats it as a privileged WAL flush).
+	// CHECKPOINT concerns local storage: do not forward it, as remote engines may treat it as a privileged operation
 }
 
 } // namespace duckdb

@@ -1,58 +1,44 @@
 #include "storage/altertable_schema_entry.hpp"
+#include "storage/altertable_catalog.hpp"
 #include "storage/altertable_transaction.hpp"
-#include "duckdb/parser/parsed_data/create_view_info.hpp"
-#include "duckdb/parser/parsed_data/create_index_info.hpp"
-#include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
-#include "duckdb/parser/parsed_data/drop_info.hpp"
-#include "duckdb/parser/constraints/list.hpp"
+#include "altertable_utils.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
-#include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
+#include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 
 namespace duckdb {
 
 AltertableSchemaEntry::AltertableSchemaEntry(Catalog &catalog, CreateSchemaInfo &info)
-    : SchemaCatalogEntry(catalog, info), tables(*this), indexes(*this) {
+    : SchemaCatalogEntry(catalog, info), tables(*this) {
 }
 
-AltertableSchemaEntry::AltertableSchemaEntry(Catalog &catalog, CreateSchemaInfo &info,
-                                             unique_ptr<AltertableResultSlice> tables,
-                                             unique_ptr<AltertableResultSlice> indexes)
-    : SchemaCatalogEntry(catalog, info), tables(*this, std::move(tables)), indexes(*this, std::move(indexes)) {
+QualifiedName AltertableSchemaEntry::GetRemoteName(const Identifier &entry_name) const {
+	return QualifiedName(Identifier(catalog.Cast<AltertableCatalog>().GetRemoteCatalog()), name, entry_name);
 }
 
-bool AltertableSchemaEntry::SchemaIsInternal(const string &name) {
-	if (name == "information_schema" || StringUtil::StartsWith(name, "pg_")) {
-		return true;
-	}
-	return false;
-}
-
-AltertableTransaction &GetAltertableTransaction(CatalogTransaction transaction) {
-	if (!transaction.transaction) {
-		throw InternalException("No transaction!?");
-	}
-	return transaction.transaction->Cast<AltertableTransaction>();
-}
-
-void AltertableSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name) {
-	DropInfo info;
-	info.type = catalog_type;
-	info.SetName(Identifier(name));
-	info.cascade = false;
-	info.if_not_found = OnEntryNotFound::RETURN_NULL;
-	DropEntry(context, info);
+optional_ptr<CatalogEntry> AltertableSchemaEntry::CreateRemoteEntry(CatalogTransaction transaction, CreateInfo &info) {
+	auto &altertable_transaction = AltertableTransaction::Get(transaction.GetContext(), catalog);
+	auto entry_name = info.GetQualifiedName().Name();
+	info.SetQualifiedName(GetRemoteName(entry_name));
+	altertable_transaction.ExecuteUpdate(info.ToString());
+	return tables.ReloadEntry(altertable_transaction, entry_name.GetIdentifierName());
 }
 
 optional_ptr<CatalogEntry> AltertableSchemaEntry::CreateTable(CatalogTransaction transaction,
                                                               BoundCreateTableInfo &info) {
-	auto &altertable_transaction = GetAltertableTransaction(transaction);
-	auto &base_info = info.Base();
-	auto table_name = base_info.GetTableName().GetIdentifierName();
-	if (base_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
-		// CREATE OR REPLACE - drop any existing entries first (if any)
-		TryDropEntry(transaction.GetContext(), CatalogType::TABLE_ENTRY, table_name);
+	auto remote_info = info.Base().Copy();
+	auto &columns = remote_info->Cast<CreateTableInfo>().columns;
+	for (idx_t i = 0; i < columns.LogicalColumnCount(); i++) {
+		auto &column = columns.GetColumnMutable(LogicalIndex(i));
+		column.SetType(AltertableUtils::ToRemoteType(column.GetType()));
 	}
-	return tables.CreateTable(altertable_transaction, info);
+	return CreateRemoteEntry(transaction, *remote_info);
+}
+
+optional_ptr<CatalogEntry> AltertableSchemaEntry::CreateView(CatalogTransaction transaction, CreateViewInfo &info) {
+	auto remote_info = info.Copy();
+	return CreateRemoteEntry(transaction, *remote_info);
 }
 
 optional_ptr<CatalogEntry> AltertableSchemaEntry::CreateFunction(CatalogTransaction transaction,
@@ -64,48 +50,6 @@ optional_ptr<CatalogEntry> AltertableSchemaEntry::CreateIndex(CatalogTransaction
                                                               TableCatalogEntry &table) {
 	throw BinderException("Altertable databases do not support creating indexes locally - use altertable_execute to "
 	                      "create indexes on the remote server");
-}
-
-string GetCreateViewSQL(AltertableSchemaEntry &schema, CreateViewInfo &info) {
-	string sql;
-	sql = "CREATE VIEW ";
-	sql += AltertableUtils::QuoteAltertableIdentifier(schema.name) + ".";
-	sql += AltertableUtils::QuoteAltertableIdentifier(info.GetViewName());
-	sql += " ";
-	if (!info.aliases.empty()) {
-		sql += "(";
-		for (idx_t i = 0; i < info.aliases.size(); i++) {
-			if (i > 0) {
-				sql += ", ";
-			}
-			auto &alias = info.aliases[i];
-			sql += AltertableUtils::QuoteAltertableIdentifier(alias);
-		}
-		sql += ") ";
-	}
-	sql += "AS ";
-	sql += info.query->ToString();
-	return sql;
-}
-
-optional_ptr<CatalogEntry> AltertableSchemaEntry::CreateView(CatalogTransaction transaction, CreateViewInfo &info) {
-	if (info.sql.empty()) {
-		throw BinderException("Cannot create view in Altertable that originated from an empty SQL statement");
-	}
-	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT ||
-	    info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
-		auto current_entry = GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
-		if (current_entry) {
-			if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
-				return current_entry;
-			}
-			// CREATE OR REPLACE - drop any existing entries first (if any)
-			TryDropEntry(transaction.GetContext(), CatalogType::VIEW_ENTRY, info.GetViewName().GetIdentifierName());
-		}
-	}
-	auto &altertable_transaction = GetAltertableTransaction(transaction);
-	altertable_transaction.ExecuteUpdate(GetCreateViewSQL(*this, info));
-	return tables.ReloadEntry(altertable_transaction, info.GetViewName().GetIdentifierName());
 }
 
 optional_ptr<CatalogEntry> AltertableSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo &info) {
@@ -139,63 +83,41 @@ optional_ptr<CatalogEntry> AltertableSchemaEntry::CreateCollation(CatalogTransac
 }
 
 void AltertableSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) {
-	if (info.type != AlterType::ALTER_TABLE) {
-		throw BinderException("Only altering tables is supported for now");
-	}
-	auto &altertable_transaction = GetAltertableTransaction(transaction);
-	auto &alter = info.Cast<AlterTableInfo>();
-	tables.AlterTable(altertable_transaction, alter);
+	auto remote_info = info.Copy();
+	remote_info->SetQualifiedName(GetRemoteName(info.GetQualifiedName().Name()));
+	AltertableTransaction::Get(transaction.GetContext(), catalog).ExecuteUpdate(remote_info->ToString());
+	tables.ClearEntries();
 }
 
-bool CatalogTypeIsSupported(CatalogType type) {
-	switch (type) {
-	case CatalogType::INDEX_ENTRY:
-	case CatalogType::TABLE_ENTRY:
-	case CatalogType::VIEW_ENTRY:
-		return true;
-	default:
-		return false;
-	}
+void AltertableSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
+	auto remote_info = info.Copy();
+	remote_info->SetQualifiedName(GetRemoteName(info.GetQualifiedName().Name()));
+	AltertableTransaction::Get(context, catalog).ExecuteUpdate(remote_info->ToString());
+	tables.ClearEntries();
+}
+
+static bool IsTableOrView(CatalogType type) {
+	return type == CatalogType::TABLE_ENTRY || type == CatalogType::VIEW_ENTRY;
 }
 
 void AltertableSchemaEntry::Scan(ClientContext &context, CatalogType type,
                                  const std::function<void(CatalogEntry &)> &callback) {
-	if (!CatalogTypeIsSupported(type)) {
-		return;
+	if (IsTableOrView(type)) {
+		tables.Scan(AltertableTransaction::Get(context, catalog), callback);
 	}
-	auto &altertable_transaction = AltertableTransaction::Get(context, catalog);
-	GetCatalogSet(type).Scan(altertable_transaction, callback);
 }
+
 void AltertableSchemaEntry::Scan(CatalogType type, const std::function<void(CatalogEntry &)> &callback) {
 	throw NotImplementedException("Scan without context not supported");
 }
 
-void AltertableSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
-	info.SetSchema(name);
-	auto &altertable_transaction = AltertableTransaction::Get(context, catalog);
-	GetCatalogSet(info.type).DropEntry(altertable_transaction, info);
-}
-
 optional_ptr<CatalogEntry> AltertableSchemaEntry::LookupEntry(CatalogTransaction transaction,
                                                               const EntryLookupInfo &lookup_info) {
-	auto catalog_type = lookup_info.GetCatalogType();
-	if (!CatalogTypeIsSupported(catalog_type)) {
+	if (!IsTableOrView(lookup_info.GetCatalogType())) {
 		return nullptr;
 	}
-	auto &altertable_transaction = GetAltertableTransaction(transaction);
-	return GetCatalogSet(catalog_type).GetEntry(altertable_transaction, lookup_info.GetEntryName());
-}
-
-AltertableCatalogSet &AltertableSchemaEntry::GetCatalogSet(CatalogType type) {
-	switch (type) {
-	case CatalogType::TABLE_ENTRY:
-	case CatalogType::VIEW_ENTRY:
-		return tables;
-	case CatalogType::INDEX_ENTRY:
-		return indexes;
-	default:
-		throw InternalException("Type not supported for GetCatalogSet");
-	}
+	auto &altertable_transaction = AltertableTransaction::Get(transaction.GetContext(), catalog);
+	return tables.GetEntry(altertable_transaction, lookup_info.GetEntryName());
 }
 
 } // namespace duckdb

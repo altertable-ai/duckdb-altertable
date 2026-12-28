@@ -1,0 +1,75 @@
+# name: test/sql/limit_pushdown.test
+# description: Limits pushed into altertable_scan return enough rows for the plan above them
+# group: [sql]
+
+require altertable
+
+require-env ALTERTABLE_TEST_HOST
+
+require-env ALTERTABLE_TEST_PORT
+
+require-env ALTERTABLE_TEST_USER
+
+require-env ALTERTABLE_TEST_PASSWORD
+
+require-env ALTERTABLE_TEST_SSL
+
+statement ok
+ATTACH 'host={ALTERTABLE_TEST_HOST} port={ALTERTABLE_TEST_PORT} user={ALTERTABLE_TEST_USER} password={ALTERTABLE_TEST_PASSWORD} ssl={ALTERTABLE_TEST_SSL}' AS limit_db (TYPE ALTERTABLE)
+
+statement ok
+CALL altertable_execute('limit_db', 'DROP TABLE IF EXISTS __limit_pushdown')
+
+statement ok
+CALL altertable_execute('limit_db', 'CREATE TABLE __limit_pushdown AS SELECT i::INTEGER AS i FROM range(200) t(i)')
+
+statement ok
+CREATE MACRO src() AS TABLE SELECT * FROM altertable_scan('host={ALTERTABLE_TEST_HOST} port={ALTERTABLE_TEST_PORT} user={ALTERTABLE_TEST_USER} password={ALTERTABLE_TEST_PASSWORD} ssl={ALTERTABLE_TEST_SSL}', 'main', '__limit_pushdown')
+
+query I
+SELECT count(*) FROM (FROM src() LIMIT 7)
+----
+7
+
+query I
+SELECT count(*) FROM (FROM src() LIMIT 7 OFFSET 196)
+----
+4
+
+query I
+SELECT count(*) FROM (FROM src() OFFSET 150)
+----
+50
+
+query I
+SELECT count(*) FROM (FROM (FROM src() LIMIT 10 OFFSET 100) LIMIT 5)
+----
+5
+
+query I
+SELECT count(*) FROM (FROM (FROM src() LIMIT 10) LIMIT 5 OFFSET 8)
+----
+2
+
+query I
+SELECT count(*) FROM (FROM (FROM src() LIMIT 50%) LIMIT 50)
+----
+50
+
+query I
+SELECT count(*) FROM (FROM src() LIMIT 5 OFFSET (SELECT 100))
+----
+5
+
+query I
+SELECT count(*) FROM (FROM src() WHERE i >= 190 LIMIT 5)
+----
+5
+
+query I
+SELECT max(i) FROM (SELECT i FROM src() ORDER BY i DESC LIMIT 5)
+----
+199
+
+statement ok
+CALL altertable_execute('limit_db', 'DROP TABLE __limit_pushdown')

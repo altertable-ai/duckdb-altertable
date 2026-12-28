@@ -62,7 +62,8 @@ Default connection behavior:
 - JSON, LIST, MAP, and unnamed STRUCT columns round-trip through attached scans and `altertable_query`
 - set `compute_size` optionally to request a compute tier for the Flight SQL session; omit it to use the server default. Accepted values: `XS`, `S`, `M`, `L`, `XL`, `2XL`/`XXL`, `3XL`/`XXXL`, `4XL`/`XXXXL`
 - DSN keys are case-insensitive and values can be quoted with single or double quotes when needed
-- Prefer secrets over inline DSNs so passwords do not appear in SQL history or attached database paths
+- `database` and `dbname` are aliases of `catalog`. When an option is given more than once, the last one wins, and options in the `ATTACH` path override the ones in the secret
+- Prefer secrets over inline DSNs so passwords do not appear in SQL history. Passwords are always redacted in the path that DuckDB shows for the attached database
 
 When the attachment only needs to select a remote catalog, a single-word path
 is accepted as shorthand for `catalog=...`:
@@ -191,6 +192,12 @@ ALTER TABLE analytics.main.new_orders ADD COLUMN note VARCHAR;
 DROP TABLE analytics.main.top_customers;
 ```
 
+When local data is written to an attached table, omitted columns get their remote
+default value, and `CREATE TABLE ... AS` stores types that Altertable does not
+support (`ENUM`, `UNION`, `BIT`, and fixed-size arrays) as `VARCHAR`. An existing
+table cannot be replaced with local data by `CREATE OR REPLACE TABLE ... AS`: drop
+it first.
+
 `READ_ONLY` attachments reject attached writes and `altertable_execute`, including
 schema/table creation, alteration, and drops.
 Attached DML and `altertable_execute` against an attached database name share the
@@ -203,8 +210,8 @@ forwarded as one Flight SQL statement. This includes same-attachment
 `UPDATE ... FROM`, `DELETE ... USING`, and remote subqueries or CTEs. Mixed
 local/remote writes and `INSERT ... RETURNING` are not supported yet and are
 rejected. Fully remote `UPDATE ... RETURNING` and `DELETE ... RETURNING`
-statements return the rows produced by the remote statement:
-Use `altertable_execute` when a statement falls outside this pushdown scope:
+statements return the rows produced by the remote statement. Use
+`altertable_execute` when a statement falls outside this pushdown scope:
 
 ```sql
 UPDATE analytics.main.new_orders SET note = 'reviewed' WHERE order_id = 1;
