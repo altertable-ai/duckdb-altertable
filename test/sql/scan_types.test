@@ -1,0 +1,87 @@
+# name: test/sql/scan_types.test
+# description: Values of all types are read correctly by altertable_query and by scans of attached tables
+# group: [sql]
+
+require altertable
+
+require-env ALTERTABLE_TEST_HOST
+
+require-env ALTERTABLE_TEST_PORT
+
+require-env ALTERTABLE_TEST_USER
+
+require-env ALTERTABLE_TEST_PASSWORD
+
+require-env ALTERTABLE_TEST_SSL
+
+statement ok
+ATTACH 'host={ALTERTABLE_TEST_HOST} port={ALTERTABLE_TEST_PORT} user={ALTERTABLE_TEST_USER} password={ALTERTABLE_TEST_PASSWORD} ssl={ALTERTABLE_TEST_SSL}' AS types_db (TYPE ALTERTABLE)
+
+statement ok
+CREATE TABLE one AS SELECT 1 AS x
+
+statement ok
+CALL altertable_execute('types_db', 'DROP TABLE IF EXISTS __scan_types')
+
+statement ok
+CALL altertable_execute('types_db', $$
+CREATE TABLE __scan_types AS SELECT
+    '00000000-0000-0000-0000-000000000001'::UUID AS u,
+    ['f0000000-0000-0000-0000-000000000001'::UUID] AS us,
+    TIMETZ '01:02:03+02' AS ttz,
+    INTERVAL '5 months 3 days' AS iv,
+    TIMESTAMP_NS '2024-01-01 12:00:00.123456789' AS ns,
+    18446744073709551616::UHUGEINT AS uh,
+    {'x y': 7, 'j': '{"a":1}'::JSON} AS st
+$$)
+
+query T
+SELECT column_type FROM (DESCRIBE types_db.main.__scan_types)
+----
+UUID
+UUID[]
+TIME WITH TIME ZONE
+INTERVAL
+TIMESTAMP_NS
+UHUGEINT
+STRUCT("x y" INTEGER, j JSON)
+
+query TT
+SELECT u, us FROM types_db.main.__scan_types, one
+----
+00000000-0000-0000-0000-000000000001	[f0000000-0000-0000-0000-000000000001]
+
+# The server stores times in UTC.
+query TT
+SELECT ttz, iv FROM types_db.main.__scan_types, one
+----
+23:02:03+00	5 months 3 days
+
+query TT
+SELECT ns, uh FROM types_db.main.__scan_types, one
+----
+2024-01-01 12:00:00.123456789	18446744073709551616
+
+query TT
+SELECT st."x y", st.j FROM types_db.main.__scan_types, one
+----
+7	{"a":1}
+
+query I
+SELECT st."x y" FROM types_db.main.__scan_types, one WHERE st."x y" = 7
+----
+7
+
+query TT
+SELECT u, iv FROM altertable_query('types_db', 'SELECT u, iv FROM __scan_types')
+----
+00000000-0000-0000-0000-000000000001	5 months 3 days
+
+# Duplicate names are allowed in a query result.
+query II
+SELECT * FROM altertable_query('types_db', 'SELECT 1 AS a, 2 AS a')
+----
+1	2
+
+statement ok
+CALL altertable_execute('types_db', 'DROP TABLE __scan_types')

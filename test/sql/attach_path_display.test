@@ -1,0 +1,48 @@
+# name: test/sql/attach_path_display.test
+# description: The path of an attached database never reveals the password
+# group: [sql]
+
+require altertable
+
+require-env ALTERTABLE_TEST_HOST
+
+require-env ALTERTABLE_TEST_PORT
+
+require-env ALTERTABLE_TEST_USER
+
+require-env ALTERTABLE_TEST_PASSWORD
+
+require-env ALTERTABLE_TEST_SSL
+
+statement ok
+ATTACH 'host={ALTERTABLE_TEST_HOST} port={ALTERTABLE_TEST_PORT} user={ALTERTABLE_TEST_USER} password={ALTERTABLE_TEST_PASSWORD} ssl={ALTERTABLE_TEST_SSL}' AS inline_db (TYPE ALTERTABLE)
+
+query I
+SELECT path LIKE '%password=****%' AND path NOT LIKE '%{ALTERTABLE_TEST_PASSWORD}%'
+FROM duckdb_databases() WHERE database_name = 'inline_db'
+----
+true
+
+statement ok
+CREATE SECRET display_secret (
+    TYPE altertable,
+    HOST '{ALTERTABLE_TEST_HOST}',
+    PORT '{ALTERTABLE_TEST_PORT}',
+    USER '{ALTERTABLE_TEST_USER}',
+    PASSWORD 'overridden by the path',
+    SSL '{ALTERTABLE_TEST_SSL}'
+)
+
+statement ok
+ATTACH 'password={ALTERTABLE_TEST_PASSWORD}' AS secret_db (TYPE ALTERTABLE, SECRET display_secret)
+
+query T
+SELECT path FROM duckdb_databases() WHERE database_name = 'secret_db'
+----
+password=****
+
+# catalog, database and dbname are aliases: the last one wins, also over the secret
+statement error
+ATTACH 'password={ALTERTABLE_TEST_PASSWORD} dbname=ignored database=__no_such_catalog' AS alias_db (TYPE ALTERTABLE, SECRET display_secret)
+----
+__no_such_catalog

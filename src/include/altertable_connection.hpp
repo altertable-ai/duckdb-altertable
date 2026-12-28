@@ -9,95 +9,42 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "altertable_connection_config.hpp"
 #include "arrow/flight/sql/client.h"
-#include "arrow/flight/api.h"
-#include "arrow/result.h"
-#include "arrow/status.h"
-#include "altertable_result.hpp"
 
 namespace duckdb {
 
-struct OwnedAltertableConnection {
-	explicit OwnedAltertableConnection(std::unique_ptr<arrow::flight::sql::FlightSqlClient> client_p = nullptr)
-	    : client(std::move(client_p)) {
-	}
-	~OwnedAltertableConnection() {
-	}
-
-	std::unique_ptr<arrow::flight::sql::FlightSqlClient> client;
-	arrow::flight::FlightCallOptions call_options;
-	std::mutex connection_lock;
-	//! The catalog name from dbname parameter - used for three-part identifiers
-	string catalog;
-};
-
+//! An authenticated Flight SQL session. Scans share ownership, so a session outlives the streams reading from it.
 class AltertableConnection {
 public:
-	explicit AltertableConnection(shared_ptr<OwnedAltertableConnection> connection = nullptr);
-	~AltertableConnection();
-	// disable copy constructors
-	AltertableConnection(const AltertableConnection &other) = delete;
-	AltertableConnection &operator=(const AltertableConnection &) = delete;
-	//! enable move constructors
-	AltertableConnection(AltertableConnection &&other) noexcept;
-	AltertableConnection &operator=(AltertableConnection &&) noexcept;
+	static shared_ptr<AltertableConnection> Open(const AltertableConnectionConfig &config);
+
+	AltertableConnection(std::unique_ptr<arrow::flight::sql::FlightSqlClient> client,
+	                     arrow::flight::FlightCallOptions call_options);
 
 public:
-	static AltertableConnection Open(const string &dsn);
-
-	// Execute a query and return the flight info (metadata)
+	//! Run a query, returning the endpoints to read the result from
 	std::unique_ptr<arrow::flight::FlightInfo> Execute(const string &query);
+	std::unique_ptr<arrow::flight::FlightStreamReader> OpenStream(const arrow::flight::FlightEndpoint &endpoint);
 	std::shared_ptr<arrow::Schema> GetExecuteSchema(const string &query);
 	int64_t ExecuteUpdate(const string &query);
 
-	std::unique_ptr<arrow::flight::FlightStreamReader>
-	QueryEndpointStream(const arrow::flight::FlightEndpoint &endpoint);
+	//! Run a metadata query, returning all values as strings (NULL as the empty string)
+	vector<vector<string>> Query(const string &query);
+	//! List the schemas of a catalog, or of every catalog if it is empty
+	vector<string> GetSchemas(const string &catalog);
 
-	unique_ptr<AltertableResult> Query(const string &query);
-
-	// Get the FlightSqlClient
-	arrow::flight::sql::FlightSqlClient *GetClient() {
-		if (!connection || !connection->client) {
-			throw InternalException("AltertableConnection::GetClient - no connection available");
-		}
-		return connection->client.get();
-	}
-
-	arrow::flight::FlightCallOptions &GetCallOptions() {
-		if (!connection) {
-			throw InternalException("AltertableConnection::GetCallOptions - no connection available");
-		}
-		return connection->call_options;
-	}
-
-	// Get the underlying shared connection
-	shared_ptr<OwnedAltertableConnection> GetSharedConnection() {
-		return connection;
-	}
-
-	// Get the DSN string
-	const string &GetDSN() const {
-		return dsn;
-	}
-
-	// Get the catalog name (from dbname parameter)
-	const string &GetCatalog() const {
-		if (!connection) {
-			static const string empty;
-			return empty;
-		}
-		return connection->catalog;
-	}
-
-	bool IsOpen();
-	void Close();
-
-	static void DebugSetPrintQueries(bool print);
-	static bool DebugPrintQueries();
+	//! A description of a query that is safe to log: it reveals neither the SQL text nor its literals
+	static string QueryFingerprint(const string &query);
+	static void SetDebugPrintQueries(bool print);
 
 private:
-	shared_ptr<OwnedAltertableConnection> connection;
-	string dsn;
+	void SetSessionOption(const string &name, const string &value, const string &label);
+	std::shared_ptr<arrow::Table> ReadTable(const arrow::flight::FlightInfo &info);
+
+private:
+	std::unique_ptr<arrow::flight::sql::FlightSqlClient> client;
+	arrow::flight::FlightCallOptions call_options;
 };
 
 } // namespace duckdb

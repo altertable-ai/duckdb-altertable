@@ -8,93 +8,42 @@
 
 #pragma once
 
-#include "altertable_utils.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "storage/altertable_connection_pool.hpp"
 
 namespace duckdb {
-class AltertableCatalog;
-class AltertableTableEntry;
-struct AltertableLocalState;
-struct AltertableGlobalState;
-class AltertableTransaction;
 
-struct AltertableBindData : public FunctionData {
-public:
-	explicit AltertableBindData(ClientContext &context);
+//! Reads either a remote table or the result of a remote query
+struct AltertableBindData : public TableFunctionData {
+	//! The attached database to read from. If empty, `dsn` is used to open a separate connection.
+	Identifier database;
+	string dsn;
 
-	string catalog_name;
-	string schema_name;
-	string table_name;
-	string sql;
-	string limit;
-	idx_t pages_approx = 0;
+	//! The query to run verbatim. If empty, the table is scanned.
+	string query;
+	string table_reference;
+	optional_ptr<TableCatalogEntry> table_entry;
+	//! The maximum number of rows that are needed from the table
+	optional_idx limit;
 
+	//! The remote column names, and the types DuckDB expects them to be returned as
 	vector<string> names;
 	vector<LogicalType> types;
 
-	string dsn;
-	string attach_path;
-
-	idx_t max_threads = 1;
-
-public:
-	void SetTablePages(idx_t approx_num_pages);
-
-	void SetCatalog(AltertableCatalog &catalog);
-	void SetTable(AltertableTableEntry &table);
-	optional_ptr<AltertableCatalog> GetCatalog() const {
-		return attached_catalog;
-	}
-	optional_ptr<AltertableTableEntry> GetTable() const {
-		return attached_table;
-	}
-
-	unique_ptr<FunctionData> Copy() const override {
-		throw NotImplementedException("AltertableBindData Copy");
-	}
-	bool Equals(const FunctionData &other_p) const override {
-		return false;
-	}
-
-private:
-	optional_ptr<AltertableCatalog> attached_catalog;
-	optional_ptr<AltertableTableEntry> attached_table;
+	unique_ptr<FunctionData> Copy() const override;
+	bool Equals(const FunctionData &other) const override;
 };
 
-class AltertableScanFunction : public TableFunction {
-public:
-	AltertableScanFunction();
-
-	static void PrepareBind(AltertableBindData &bind, idx_t approx_num_pages);
-};
-
-//! Recognize scans from ATTACH ... (TYPE ALTERTABLE) and altertable_scan(); `function.name` is not always reliable.
-bool IsAltertableScanTableFunction(const TableFunction &function);
-
-class AltertableScanFunctionFilterPushdown : public TableFunction {
-public:
-	AltertableScanFunctionFilterPushdown();
-};
-
-class AltertableQueryFunction : public TableFunction {
-public:
-	AltertableQueryFunction();
-};
-
-class AltertableQueryByNameFunction : public TableFunction {
-public:
-	AltertableQueryByNameFunction();
-};
-
-class AltertableExecuteFunction : public TableFunction {
-public:
-	AltertableExecuteFunction();
-};
-
-class AltertableExecuteByNameFunction : public TableFunction {
-public:
-	AltertableExecuteByNameFunction();
+struct AltertableFunctions {
+	//! altertable_scan(dsn, schema, table), also used to scan attached tables
+	static TableFunction GetScanFunction();
+	//! altertable_query(database or dsn, query)
+	static TableFunction GetQueryFunction();
+	//! altertable_query_by_name(database, query), used to run queries that were pushed down as a whole
+	static TableFunction GetQueryByNameFunction();
+	//! altertable_execute(database, statement)
+	static TableFunction GetExecuteFunction();
+	//! altertable_execute_by_name(database, statement), used to run statements that were pushed down as a whole
+	static TableFunction GetExecuteByNameFunction();
 };
 
 } // namespace duckdb

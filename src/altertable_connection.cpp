@@ -1,220 +1,169 @@
 #include "altertable_connection.hpp"
-#include "altertable_result.hpp"
-#include "altertable_utils.hpp"
-#include "duckdb/common/string_util.hpp"
-#include "duckdb/common/exception.hpp"
 
-#include "arrow/flight/sql/client.h"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/printer.hpp"
+#include "duckdb/common/string_util.hpp"
+
 #include "arrow/ipc/dictionary.h"
+#include "arrow/scalar.h"
 #include "arrow/table.h"
 
 namespace duckdb {
 
-static bool debug_altertable_print_queries = false;
+static atomic<bool> debug_print_queries {false};
 
-static void DebugPrintQueryFingerprint(const string &query) {
-	if (debug_altertable_print_queries) {
-		Printer::Print("Altertable " + AltertableUtils::QueryFingerprint(query) + "\n");
+template <class T>
+static T Unwrap(arrow::Result<T> result, const string &error_message) {
+	if (!result.ok()) {
+		throw IOException("%s: %s", error_message, result.status().ToString());
+	}
+	return std::move(result).ValueOrDie();
+}
+
+string AltertableConnection::QueryFingerprint(const string &query) {
+	return StringUtil::Format("remote SQL (%llu bytes, fingerprint %llu)", query.size(), std::hash<string> {}(query));
+}
+
+void AltertableConnection::SetDebugPrintQueries(bool print) {
+	debug_print_queries = print;
+}
+
+static void DebugPrintQuery(const string &query) {
+	if (debug_print_queries) {
+		Printer::Print("Altertable " + AltertableConnection::QueryFingerprint(query) + "\n");
 	}
 }
 
-static void SetAltertableSessionOption(arrow::flight::sql::FlightSqlClient &sql_client,
-                                       arrow::flight::FlightCallOptions &call_options, const string &session_key,
-                                       const string &value, const string &option_label) {
-	arrow::flight::SetSessionOptionsRequest session_request;
-	session_request.session_options.emplace(session_key, value);
-	auto session_result = sql_client.SetSessionOptions(call_options, session_request);
-	if (!session_result.ok()) {
-		throw IOException("Failed to set Altertable session %s \"%s\": %s", option_label, value,
-		                  session_result.status().ToString());
-	}
-	auto set_result = session_result.ValueOrDie();
-	auto option_error = set_result.errors.find(session_key);
-	if (option_error != set_result.errors.end()) {
-		throw IOException("Failed to set Altertable session %s \"%s\": %s", option_label, value,
-		                  arrow::flight::ToString(option_error->second.value));
-	}
+AltertableConnection::AltertableConnection(std::unique_ptr<arrow::flight::sql::FlightSqlClient> client_p,
+                                           arrow::flight::FlightCallOptions call_options_p)
+    : client(std::move(client_p)), call_options(std::move(call_options_p)) {
 }
 
-AltertableConnection::AltertableConnection(shared_ptr<OwnedAltertableConnection> connection_p)
-    : connection(std::move(connection_p)) {
-}
-
-AltertableConnection::~AltertableConnection() {
-	Close();
-}
-
-AltertableConnection::AltertableConnection(AltertableConnection &&other) noexcept {
-	std::swap(connection, other.connection);
-	std::swap(dsn, other.dsn);
-}
-
-AltertableConnection &AltertableConnection::operator=(AltertableConnection &&other) noexcept {
-	std::swap(connection, other.connection);
-	std::swap(dsn, other.dsn);
-	return *this;
-}
-
-AltertableConnection AltertableConnection::Open(const string &dsn) {
-	auto config = AltertableConnectionConfig::Parse(dsn);
-
-	arrow::Result<arrow::flight::Location> location_result;
-
-	if (config.ssl) {
-		location_result = arrow::flight::Location::ForGrpcTls(config.host, config.port);
-	} else {
-		location_result = arrow::flight::Location::ForGrpcTcp(config.host, config.port);
+static std::pair<std::string, std::string> Authenticate(arrow::flight::FlightClient &client,
+                                                        const AltertableConnectionConfig &config) {
+	auto result = client.AuthenticateBasicToken({}, config.user, config.password);
+	if (result.ok()) {
+		return result.ValueOrDie();
 	}
-
-	if (!location_result.ok()) {
-		throw IOException("Failed to create location: " + location_result.status().ToString());
+	// Flight connects lazily: this is the first RPC, so it also reports transport failures
+	auto message = result.status().ToString();
+	auto lower = StringUtil::Lower(message);
+	bool rejected = StringUtil::Contains(lower, "unauthenticated") || StringUtil::Contains(lower, "unauthorized") ||
+	                StringUtil::Contains(lower, "authentication") || StringUtil::Contains(lower, "authorization");
+	if (result.status().IsIOError() && !rejected) {
+		throw IOException("Failed to connect to Flight server: " + message);
 	}
+	throw IOException("Authentication failed: " + message);
+}
 
-	auto location = location_result.ValueOrDie();
+shared_ptr<AltertableConnection> AltertableConnection::Open(const AltertableConnectionConfig &config) {
+	auto location = Unwrap(config.ssl ? arrow::flight::Location::ForGrpcTls(config.host, config.port)
+	                                  : arrow::flight::Location::ForGrpcTcp(config.host, config.port),
+	                       "Failed to create location");
+	auto client = Unwrap(arrow::flight::FlightClient::Connect(location), "Failed to connect to Flight server");
 
-	auto flight_client_result = arrow::flight::FlightClient::Connect(location);
-
-	if (!flight_client_result.ok()) {
-		throw IOException("Failed to connect to Flight server: " + flight_client_result.status().ToString());
-	}
-
-	auto flight_client = std::move(flight_client_result).ValueOrDie();
-
-	// Authentication setup
 	arrow::flight::FlightCallOptions call_options;
+	// DuckDB reads the Arrow buffers in place and requires them to be aligned
+	call_options.read_options.ensure_alignment = arrow::ipc::Alignment::kDataTypeSpecificAlignment;
 	if (!config.user.empty() && !config.password.empty()) {
-		auto auth_result = flight_client->AuthenticateBasicToken({}, config.user, config.password);
-		if (!auth_result.ok()) {
-			auto status = auth_result.status();
-			auto message = status.ToString();
-			auto lower = StringUtil::Lower(message);
-			// Flight connect is lazy; the first RPC is authentication. Transport
-			// failures must surface as connection errors, not credential errors.
-			bool unauthenticated =
-			    StringUtil::Contains(lower, "unauthenticated") || StringUtil::Contains(lower, "unauthorized") ||
-			    StringUtil::Contains(lower, "authentication") || StringUtil::Contains(lower, "authorization");
-			if (status.IsIOError() && !unauthenticated) {
-				throw IOException("Failed to connect to Flight server: " + message);
-			}
-			throw IOException("Authentication failed: " + message);
-		}
-
-		auto bearer_token = auth_result.ValueOrDie();
-		call_options.headers.push_back(bearer_token);
+		call_options.headers.push_back(Authenticate(*client, config));
 	}
 
-	auto sql_client = std::make_unique<arrow::flight::sql::FlightSqlClient>(std::move(flight_client));
-
+	auto connection = make_shared_ptr<AltertableConnection>(
+	    std::make_unique<arrow::flight::sql::FlightSqlClient>(std::move(client)), std::move(call_options));
 	if (!config.catalog.empty()) {
-		SetAltertableSessionOption(*sql_client, call_options, "catalog", config.catalog, "catalog");
+		connection->SetSessionOption("catalog", config.catalog, "catalog");
 	}
 	if (!config.compute_size.empty()) {
-		SetAltertableSessionOption(*sql_client, call_options, "compute_size", config.compute_size, "compute size");
+		connection->SetSessionOption("compute_size", config.compute_size, "compute size");
 	}
+	return connection;
+}
 
-	auto connection = make_shared_ptr<OwnedAltertableConnection>(std::move(sql_client));
-	connection->call_options = call_options;
-	connection->catalog = config.catalog;
-
-	AltertableConnection result;
-	result.connection = std::move(connection);
-	result.dsn = dsn;
-	return result;
+void AltertableConnection::SetSessionOption(const string &name, const string &value, const string &label) {
+	auto error_message = StringUtil::Format("Failed to set Altertable session %s \"%s\"", label, value);
+	arrow::flight::SetSessionOptionsRequest request;
+	request.session_options.emplace(name, value);
+	auto result = Unwrap(client->SetSessionOptions(call_options, request), error_message);
+	auto option_error = result.errors.find(name);
+	if (option_error != result.errors.end()) {
+		throw IOException("%s: %s", error_message, arrow::flight::ToString(option_error->second.value));
+	}
 }
 
 std::unique_ptr<arrow::flight::FlightInfo> AltertableConnection::Execute(const string &query) {
-	DebugPrintQueryFingerprint(query);
-
-	auto result = GetClient()->Execute(GetCallOptions(), query);
-	if (!result.ok()) {
-		throw IOException("Failed to execute query: " + result.status().ToString());
-	}
-	return std::move(result.ValueOrDie());
-}
-
-std::shared_ptr<arrow::Schema> AltertableConnection::GetExecuteSchema(const string &query) {
-	DebugPrintQueryFingerprint(query);
-
-	auto result = GetClient()->GetExecuteSchema(GetCallOptions(), query);
-	arrow::ipc::DictionaryMemo memo;
-	if (!result.ok()) {
-		auto info = Execute(query);
-		auto schema_result = info->GetSchema(&memo);
-		if (!schema_result.ok()) {
-			throw IOException("Failed to get query schema: " + schema_result.status().ToString());
-		}
-		return schema_result.ValueOrDie();
-	}
-	auto schema_result = result.ValueOrDie()->GetSchema(&memo);
-	if (!schema_result.ok()) {
-		throw IOException("Failed to deserialize query schema: " + schema_result.status().ToString());
-	}
-	return schema_result.ValueOrDie();
-}
-
-int64_t AltertableConnection::ExecuteUpdate(const string &query) {
-	DebugPrintQueryFingerprint(query);
-
-	auto result = GetClient()->ExecuteUpdate(GetCallOptions(), query);
-	if (!result.ok()) {
-		throw IOException("Failed to execute update: " + result.status().ToString());
-	}
-	return result.ValueOrDie();
+	DebugPrintQuery(query);
+	return Unwrap(client->Execute(call_options, query), "Failed to execute query");
 }
 
 std::unique_ptr<arrow::flight::FlightStreamReader>
-AltertableConnection::QueryEndpointStream(const arrow::flight::FlightEndpoint &endpoint) {
-	auto result = GetClient()->DoGet(GetCallOptions(), endpoint.ticket);
+AltertableConnection::OpenStream(const arrow::flight::FlightEndpoint &endpoint) {
+	return Unwrap(client->DoGet(call_options, endpoint.ticket), "Failed to get stream");
+}
+
+std::shared_ptr<arrow::Schema> AltertableConnection::GetExecuteSchema(const string &query) {
+	DebugPrintQuery(query);
+	arrow::ipc::DictionaryMemo memo;
+	auto result = client->GetExecuteSchema(call_options, query);
 	if (!result.ok()) {
-		throw IOException("Failed to get stream: " + result.status().ToString());
+		// not every statement can be described up front - the schema also comes with the result
+		return Unwrap(Execute(query)->GetSchema(&memo), "Failed to get query schema");
 	}
-
-	return std::move(result.ValueOrDie());
+	return Unwrap(result.ValueOrDie()->GetSchema(&memo), "Failed to deserialize query schema");
 }
 
-bool AltertableConnection::IsOpen() {
-	return connection.get() != nullptr;
+int64_t AltertableConnection::ExecuteUpdate(const string &query) {
+	DebugPrintQuery(query);
+	return Unwrap(client->ExecuteUpdate(call_options, query), "Failed to execute update");
 }
 
-void AltertableConnection::Close() {
-	if (!IsOpen()) {
-		return;
+std::shared_ptr<arrow::Table> AltertableConnection::ReadTable(const arrow::flight::FlightInfo &info) {
+	std::vector<std::shared_ptr<arrow::Table>> tables;
+	for (auto &endpoint : info.endpoints()) {
+		tables.push_back(Unwrap(OpenStream(endpoint)->ToTable(), "Failed to read stream"));
 	}
-	connection = nullptr;
-}
-
-void AltertableConnection::DebugSetPrintQueries(bool print) {
-	debug_altertable_print_queries = print;
-}
-
-bool AltertableConnection::DebugPrintQueries() {
-	return debug_altertable_print_queries;
-}
-
-unique_ptr<AltertableResult> AltertableConnection::Query(const string &query) {
-	auto info = Execute(query);
-
-	if (info->endpoints().empty()) {
-		return make_uniq<AltertableResult>();
+	if (tables.empty()) {
+		throw IOException("Altertable returned no endpoints to read the result from");
 	}
+	return Unwrap(arrow::ConcatenateTables(tables), "Failed to concatenate Flight endpoint tables");
+}
 
-	vector<std::shared_ptr<arrow::Table>> tables;
-	for (auto &endpoint : info->endpoints()) {
-		auto stream = QueryEndpointStream(endpoint);
-		auto table_result = stream->ToTable();
-		if (!table_result.ok()) {
-			throw IOException("Failed to read stream table: " + table_result.status().ToString());
+static string GetString(const arrow::ChunkedArray &column, int64_t row) {
+	auto value = Unwrap(column.GetScalar(row), "Failed to read metadata");
+	return value->is_valid ? value->ToString() : string();
+}
+
+vector<vector<string>> AltertableConnection::Query(const string &query) {
+	auto table = ReadTable(*Execute(query));
+	vector<vector<string>> rows;
+	for (int64_t row = 0; row < table->num_rows(); row++) {
+		vector<string> values;
+		for (auto &column : table->columns()) {
+			values.push_back(GetString(*column, row));
 		}
-		tables.push_back(table_result.ValueOrDie());
+		rows.push_back(std::move(values));
 	}
-	if (tables.size() == 1) {
-		return make_uniq<AltertableResult>(std::move(tables[0]));
+	return rows;
+}
+
+vector<string> AltertableConnection::GetSchemas(const string &catalog) {
+	auto info = Unwrap(client->GetDbSchemas(call_options, catalog.empty() ? nullptr : &catalog, nullptr),
+	                   "Failed to list schemas");
+	auto table = ReadTable(*info);
+	auto catalogs = table->GetColumnByName("catalog_name");
+	auto schemas = table->GetColumnByName("db_schema_name");
+	if (!schemas) {
+		throw IOException("Failed to list schemas: the result did not include a db_schema_name column");
 	}
-	auto concat_result = arrow::ConcatenateTables(tables);
-	if (!concat_result.ok()) {
-		throw IOException("Failed to concatenate Flight endpoint tables: " + concat_result.status().ToString());
+	vector<string> result;
+	for (int64_t row = 0; row < table->num_rows(); row++) {
+		// the catalog filter is a hint that servers may ignore
+		auto row_catalog = catalogs ? GetString(*catalogs, row) : string();
+		if (catalog.empty() || row_catalog.empty() || row_catalog == catalog) {
+			result.push_back(GetString(*schemas, row));
+		}
 	}
-	return make_uniq<AltertableResult>(concat_result.ValueOrDie());
+	return result;
 }
 
 } // namespace duckdb

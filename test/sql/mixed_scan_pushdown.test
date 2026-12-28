@@ -1,0 +1,95 @@
+# name: test/sql/mixed_scan_pushdown.test
+# description: Scans of attached tables in plans that also read local data
+# group: [sql]
+
+require altertable
+
+require-env ALTERTABLE_TEST_HOST
+
+require-env ALTERTABLE_TEST_PORT
+
+require-env ALTERTABLE_TEST_USER
+
+require-env ALTERTABLE_TEST_PASSWORD
+
+require-env ALTERTABLE_TEST_SSL
+
+statement ok
+ATTACH 'host={ALTERTABLE_TEST_HOST} port={ALTERTABLE_TEST_PORT} user={ALTERTABLE_TEST_USER} password={ALTERTABLE_TEST_PASSWORD} ssl={ALTERTABLE_TEST_SSL}' AS mixed_db (TYPE ALTERTABLE)
+
+statement ok
+CALL altertable_execute('mixed_db', 'DROP TABLE IF EXISTS __mixed_scan')
+
+statement ok
+CALL altertable_execute('mixed_db', 'CREATE TABLE __mixed_scan ("My Col" INTEGER, "order" VARCHAR, "a""b" INTEGER)')
+
+statement ok
+CALL altertable_execute('mixed_db', 'INSERT INTO __mixed_scan SELECT i, ''o'' || i, i FROM range(200) t(i)')
+
+statement ok
+CREATE TABLE one AS SELECT 1 AS x
+
+# No column of the remote table is needed.
+query I
+SELECT count(*) FROM mixed_db.main.__mixed_scan, one
+----
+200
+
+query I
+SELECT count(*) FROM (SELECT * FROM mixed_db.main.__mixed_scan LIMIT 50), one
+----
+50
+
+query I
+SELECT count(DISTINCT t.rowid) FROM mixed_db.main.__mixed_scan t, one
+----
+200
+
+# Column names in filters are quoted.
+query II
+SELECT "My Col", "a""b" FROM mixed_db.main.__mixed_scan, one WHERE "My Col" = 5 AND "order" = 'o5' AND "a""b" + 1 = 6
+----
+5	5
+
+# DuckDB adds optional filters for these, which must not end up in the remote query as they are.
+query I
+SELECT "My Col" FROM mixed_db.main.__mixed_scan, one WHERE "My Col" IN (1, 10, 11, 50) ORDER BY 1
+----
+1
+10
+11
+50
+
+query I
+SELECT count(*) FROM mixed_db.main.__mixed_scan, one WHERE "order" LIKE 'o1%' OR "order" IS NULL
+----
+111
+
+query I
+SELECT "My Col" FROM mixed_db.main.__mixed_scan, one ORDER BY "My Col" DESC LIMIT 3
+----
+199
+198
+197
+
+statement ok
+CREATE TABLE keys AS SELECT (range * 3)::INTEGER AS k FROM range(100)
+
+query II
+SELECT count(*), sum("My Col") FROM mixed_db.main.__mixed_scan JOIN keys ON "My Col" = k
+----
+67	6633
+
+query I
+SELECT count(*) FROM mixed_db.main.__mixed_scan WHERE "My Col" IN (SELECT k FROM keys)
+----
+67
+
+# Filters that compare columns are evaluated locally.
+query I
+SELECT count(*) FROM mixed_db.main.__mixed_scan, one WHERE "My Col" >= "a""b" + x - 1
+----
+200
+
+statement ok
+CALL altertable_execute('mixed_db', 'DROP TABLE __mixed_scan')

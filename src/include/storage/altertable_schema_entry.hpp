@@ -10,16 +10,12 @@
 
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "storage/altertable_table_set.hpp"
-#include "storage/altertable_index_set.hpp"
 
 namespace duckdb {
-class AltertableTransaction;
 
 class AltertableSchemaEntry : public SchemaCatalogEntry {
 public:
 	AltertableSchemaEntry(Catalog &catalog, CreateSchemaInfo &info);
-	AltertableSchemaEntry(Catalog &catalog, CreateSchemaInfo &info, unique_ptr<AltertableResultSlice> tables,
-	                      unique_ptr<AltertableResultSlice> indexes);
 
 public:
 	optional_ptr<CatalogEntry> CreateTable(CatalogTransaction transaction, BoundCreateTableInfo &info) override;
@@ -42,21 +38,14 @@ public:
 	void DropEntry(ClientContext &context, DropInfo &info) override;
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) override;
 
-	static bool SchemaIsInternal(const string &name);
-
 private:
-	void AlterTable(AltertableTransaction &transaction, RenameTableInfo &info);
-	void AlterTable(AltertableTransaction &transaction, RenameColumnInfo &info);
-	void AlterTable(AltertableTransaction &transaction, AddColumnInfo &info);
-	void AlterTable(AltertableTransaction &transaction, RemoveColumnInfo &info);
-
-	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name);
-
-	AltertableCatalogSet &GetCatalogSet(CatalogType type);
+	//! The name of an entry of this schema on the remote server
+	QualifiedName GetRemoteName(const Identifier &name) const;
+	//! Create a table or view, and load the resulting entry
+	optional_ptr<CatalogEntry> CreateRemoteEntry(CatalogTransaction transaction, CreateInfo &info);
 
 private:
 	AltertableTableSet tables;
-	AltertableIndexSet indexes;
 };
 
 } // namespace duckdb
